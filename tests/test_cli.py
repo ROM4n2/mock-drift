@@ -103,3 +103,30 @@ def test_cli_report_only_returns_zero(
     assert code == 0
     assert "tests/test_mod.py:3 | missing_sym | app.mod" in captured.out
     assert "--report-only" in captured.out
+
+
+def test_cli_version_uses_package_metadata(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import importlib.metadata
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda pkg: "9.9.9-test")
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--version"])
+
+    assert exc_info.value.code == 0
+    assert capsys.readouterr().out.strip() == "mock-drift 9.9.9-test"
+
+
+def test_cli_version_reports_installed_distribution_version(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import importlib.metadata
+
+    expected = importlib.metadata.version("mock-drift")
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--version"])
+
+    assert exc_info.value.code == 0
+    assert capsys.readouterr().out.strip() == f"mock-drift {expected}"

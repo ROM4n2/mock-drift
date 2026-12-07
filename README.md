@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/ROM4n2/mock-drift/blob/main/LICENSE)
 [![Dependencies: zero](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](https://github.com/ROM4n2/mock-drift/blob/main/pyproject.toml)
 
-Zero-dependency AST gate that catches stale `monkeypatch.setattr(<obj>, "<symbol>", ...)` sites where the patched symbol is no longer referenced in the target production module (and is not a self-owned `__all__` export).
+Zero-dependency AST gate that catches stale `monkeypatch.setattr`, `unittest.mock.patch` / `patch.object`, and `pytest-mock` `mocker.patch` / `mocker.patch.object` sites where the patched symbol is no longer referenced in the target production module (and is not a self-owned `__all__` export).
 
 ## Quick Start
 
@@ -27,7 +27,7 @@ Or add it as a `pre-commit` hook in `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/ROM4n2/mock-drift
-    rev: v0.1.0
+    rev: v0.2.0
     hooks:
       - id: mock-drift
 ```
@@ -92,15 +92,22 @@ mock-drift tests/test_api.py tests/unit/
 
 # Report findings without failing the build (exits 0; env/config errors still exit 2)
 mock-drift --report-only
+
+# Print installed package version
+mock-drift --version
 ```
 
 ## Inline Exemptions
 
-Place `# mock-drift-ok: <reason>` on the `monkeypatch.setattr(...)` call line or the line immediately above it. Empty reasons are rejected and still fail the check.
+Place `# mock-drift-ok: <reason>` on the patch call / `@patch(...)` decorator line or the line immediately above it. Empty reasons are rejected and still fail the check.
 
 ```python
 # mock-drift-ok: looked up dynamically via importlib registry
 monkeypatch.setattr(mod.plugin, "legacy_hook", fake_hook)
+
+@patch("mypkg.client.legacy_hook")  # mock-drift-ok: consumed lazily via module attribute
+def test_legacy(mock_hook):
+    ...
 ```
 
 ## Exit Codes
@@ -111,15 +118,22 @@ monkeypatch.setattr(mod.plugin, "legacy_hook", fake_hook)
 
 ## Known Scope & Roadmap
 
-### v0.1 Scope
+### v0.2 Scope
 
-- Statically checks `monkeypatch.setattr(<obj>, "<symbol>", ...)` across test files, resolving `<obj>` via `import` / `from ... import` chains against configured production packages and source roots.
-- Passes when `<symbol>` is still referenced in the target module or declared as a self-owned `__all__` export (direct definitions or direct submodules of `__init__.py`; bare re-exports are still flagged).
-- Enforces non-empty `# mock-drift-ok: <reason>` inline exemptions (same line or line above) and deterministic `0`/`1`/`2` exit codes.
+- **Supported patch call sites** (decorators `@...`, `with ...:` context managers, plain calls, and positional or keyword `target=` / `attribute=` / `name=` arguments):
+  - `monkeypatch.setattr(<obj>, "<symbol>", ...)` and 2-argument dotted-string `monkeypatch.setattr("pkg.mod.sym", value, ...)`.
+  - `unittest.mock.patch("pkg.mod.sym", ...)` / `mock.patch(...)` / `patch(...)` and `patch.object(obj, "sym", ...)` (matched strictly when bound via standard `unittest` / `unittest.mock` imports, avoiding false positives on custom functions named `patch`).
+  - `pytest-mock` `mocker.patch("pkg.mod.sym", ...)` and `mocker.patch.object(obj, "sym", ...)` (conventional `mocker` fixture name).
+- **Dotted-string false-positive protection:**
+  - Splits literal dotted paths against `targets` and `src-roots` to match the longest reachable production module (`.py` or `/__init__.py`); non-target paths are ignored.
+  - **Depth = 1 (`"<prod_mod>.<sym>"`)**: runs the same module AST reference + self-owned `__all__` export check as object-addressed `monkeypatch.setattr`.
+  - **Depth >= 2 (`"<prod_mod>.<ClassOrObj>.<attr>"`)**: validates only that `<ClassOrObj>` is defined or referenced in `<prod_mod>`, without inferring cross-class inheritance chains on `<attr>`.
+- **Dynamic-creation opt-ins skipped by default:** calls explicitly declaring `create=True` (`patch` / `patch.object` / `mocker.patch` / `mocker.patch.object`) or `raising=False` (`monkeypatch.setattr`) are skipped to avoid false positives on intentional dynamic attribute creation.
+- Enforces non-empty `# mock-drift-ok: <reason>` inline exemptions (same line or line above, including `@patch(...)` decorators) and deterministic `0`/`1`/`2` exit codes.
 - Pure Python standard library (`>=3.11`) with zero runtime dependencies.
-- **Intentional exclusions (to avoid false positives):** dynamic symbol names (`setattr(obj, name_var, ...)`), local variable reassignments (`m = mod; monkeypatch.setattr(m, ...)`), relative imports, `import *`, and dotted-string first arguments (`monkeypatch.setattr("pkg.mod.sym", ...)`).
+- **Intentional exclusions (to avoid false positives):** dynamic symbol names (`setattr(obj, name_var, ...)`), dynamic string targets (f-strings, string concatenation), `patch.dict`, `patch.multiple`, local variable reassignments (`m = mod; monkeypatch.setattr(m, ...)`), relative imports, and `import *`.
 
-### Roadmap (v0.2)
+### Roadmap (v0.3+)
 
-- Support `unittest.mock.patch(...)` and `unittest.mock.patch.object(...)` target validation.
-- Support `pytest-mock` `mocker.patch(...)` and `mocker.patch.object(...)` target validation.
+- Optional machine-readable output formats (e.g., JSON / SARIF) for CI annotations.
+- Optional cross-module consumer analysis for module-level definitions patched from downstream callers.

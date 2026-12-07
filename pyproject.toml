@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mock-drift"
-version = "0.1.0"
-description = "Zero-dependency AST gate catching stale monkeypatch.setattr targets against production modules."
+version = "0.2.0"
+description = "Zero-dependency AST gate catching stale monkeypatch.setattr, unittest.mock.patch, and mocker.patch targets against production modules."
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Haoyu Xi", email = "beianderen@gmail.com" }]
@@ -14,6 +14,8 @@ dependencies = []
 keywords = [
     "pytest",
     "monkeypatch",
+    "unittest-mock",
+    "pytest-mock",
     "ast",
     "linter",
     "pre-commit",

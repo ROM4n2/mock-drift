@@ -1,6 +1,8 @@
-"""mock-drift: AST gate catching stale monkeypatch.setattr targets."""
+"""mock-drift: AST gate catching stale Python mock and monkeypatch targets."""
 
 from __future__ import annotations
+
+from importlib.metadata import PackageNotFoundError, version
 
 from mock_drift.config import (
     DEFAULT_EXCLUDE,
@@ -23,7 +25,10 @@ from mock_drift.scanner import (
     suppression_state,
 )
 
-__version__ = "0.1.0"
+try:
+    __version__ = version("mock-drift")
+except PackageNotFoundError:
+    __version__ = "0.2.0"
 
 __all__ = [
     "DEFAULT_EXCLUDE",

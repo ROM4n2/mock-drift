@@ -30,6 +30,16 @@ class RawHit(NamedTuple):
     obj: str
 
 
+class _ParsedHit(NamedTuple):
+    """Internal AST hit carrying depth-based definition-allowance semantics."""
+
+    line: int
+    symbol: str
+    module: str
+    obj: str
+    allow_defined: bool = False
+
+
 class Site(NamedTuple):
     """Confirmed mock-drift candidate with suppression metadata."""
 
@@ -177,10 +187,8 @@ def _module_file(src_roots: Sequence[Path], dotted: str) -> Path | None:
     return None
 
 
-def _resolve_module(
-    src_roots: Sequence[Path], aliases: dict[str, str], expr: ast.expr
-) -> tuple[str, Path] | None:
-    """Resolve `<obj>` to the longest reachable `(dotted_module, file_path)` prefix."""
+def _resolve_expr_dotted(aliases: dict[str, str], expr: ast.expr) -> str | None:
+    """Resolve an `ast.Name` / `ast.Attribute` chain through static import `aliases`."""
     attrs: list[str] = []
     node: ast.expr = expr
     while isinstance(node, ast.Attribute):
@@ -191,13 +199,48 @@ def _resolve_module(
     base = aliases.get(node.id)
     if base is None:
         return None
-    candidate = base if not attrs else base + "." + ".".join(reversed(attrs))
+    return base if not attrs else base + "." + ".".join(reversed(attrs))
+
+
+def _resolve_module(
+    src_roots: Sequence[Path], aliases: dict[str, str], expr: ast.expr
+) -> tuple[str, Path] | None:
+    """Resolve `<obj>` to the longest reachable `(dotted_module, file_path)` prefix."""
+    candidate = _resolve_expr_dotted(aliases, expr)
+    if candidate is None:
+        return None
     parts = candidate.split(".")
     for end in range(len(parts), 0, -1):
         dotted = ".".join(parts[:end])
         path = _module_file(src_roots, dotted)
         if path is not None:
             return dotted, path
+    return None
+
+
+def _resolve_dotted_target(
+    src_roots: Sequence[Path],
+    target_roots: frozenset[str],
+    dotted_target: str,
+) -> tuple[str, str, bool] | None:
+    """Resolve a dotted patch target string into `(module, symbol, allow_defined)`.
+
+    - Matches the longest reachable production module prefix leaving >= 1 trailing segment.
+    - Depth == 1 (`<prod_mod>.<sym>`): returns `(prod_mod, sym, False)`.
+    - Depth >= 2 (`<prod_mod>.<ClassOrObj>.<attr>...`): returns `(prod_mod, ClassOrObj, True)`.
+    """
+    if not dotted_target:
+        return None
+    parts = dotted_target.split(".")
+    if len(parts) < 2 or not all(part.isidentifier() for part in parts):
+        return None
+    if parts[0] not in target_roots:
+        return None
+    for end in range(len(parts) - 1, 0, -1):
+        module = ".".join(parts[:end])
+        if _module_file(src_roots, module) is not None:
+            remaining = parts[end:]
+            return module, remaining[0], len(remaining) >= 2
     return None
 
 
@@ -268,14 +311,57 @@ def _exports_own_member(
     return _module_file(src_roots, f"{module}.{symbol}") is not None
 
 
+def _collect_target_names(target: ast.expr, names: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        names.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _collect_target_names(elt, names)
+    elif isinstance(target, ast.Starred):
+        _collect_target_names(target.value, names)
+
+
+def _collect_scope_definitions(stmts: Sequence[ast.stmt], names: set[str]) -> None:
+    """Collect module-scope definitions without descending into functions or classes."""
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(stmt.name)
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                _collect_target_names(target, names)
+        elif isinstance(stmt, ast.AnnAssign):
+            _collect_target_names(stmt.target, names)
+        elif isinstance(stmt, ast.If):
+            _collect_scope_definitions(stmt.body, names)
+            _collect_scope_definitions(stmt.orelse, names)
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            _collect_scope_definitions(stmt.body, names)
+            for handler in stmt.handlers:
+                _collect_scope_definitions(handler.body, names)
+            _collect_scope_definitions(stmt.orelse, names)
+            _collect_scope_definitions(stmt.finalbody, names)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            _collect_scope_definitions(stmt.body, names)
+
+
 def _module_references_symbol(
-    src_roots: Sequence[Path], module: str, symbol: str, source: str
+    src_roots: Sequence[Path],
+    module: str,
+    symbol: str,
+    source: str,
+    *,
+    allow_defined: bool = False,
 ) -> bool:
     tree = ast.parse(source)
     visitor = _SymbolReferenceVisitor(symbol)
     visitor.visit(tree)
     if visitor.found:
         return True
+    if allow_defined:
+        defined: set[str] = set()
+        _collect_scope_definitions(tree.body, defined)
+        if symbol in defined:
+            return True
     return _exports_own_member(src_roots, module, tree, symbol)
 
 
@@ -302,13 +388,17 @@ def _module_reference_cached(
     module: str,
     symbol: str,
     sources: dict[str, str],
-    results: dict[tuple[str, str], bool],
+    results: dict[tuple[str, str, bool], bool],
+    *,
+    allow_defined: bool = False,
 ) -> bool:
-    key = (module, symbol)
+    key = (module, symbol, allow_defined)
     if key not in results:
         source = _module_source(src_roots, module, sources)
         try:
-            results[key] = _module_references_symbol(src_roots, module, symbol, source)
+            results[key] = _module_references_symbol(
+                src_roots, module, symbol, source, allow_defined=allow_defined
+            )
         except SyntaxError as exc:
             raise ScanEnvironmentError(
                 f"Unable to parse target module {module}:{exc.lineno}: {exc.msg}"
@@ -316,40 +406,169 @@ def _module_reference_cached(
     return results[key]
 
 
+def _kw_map(call: ast.Call) -> dict[str, ast.expr]:
+    """Return explicit keyword arguments (ignoring `**kwargs` unpacking)."""
+    return {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+
+
+def _get_arg(
+    call: ast.Call,
+    kw_args: dict[str, ast.expr],
+    pos: int,
+    name: str,
+) -> ast.expr | None:
+    if name in kw_args:
+        return kw_args[name]
+    if pos < len(call.args):
+        if any(isinstance(arg, ast.Starred) for arg in call.args[: pos + 1]):
+            return None
+        return call.args[pos]
+    return None
+
+
+def _is_bool_literal(expr: ast.expr | None, expected: bool) -> bool:
+    return isinstance(expr, ast.Constant) and expr.value is expected
+
+
+def _classify_patch_call(func: ast.expr, aliases: dict[str, str]) -> str | None:
+    """Classify supported mock/monkeypatch call expressions."""
+    if (
+        isinstance(func, ast.Attribute)
+        and func.attr == "setattr"
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "monkeypatch"
+    ):
+        return "monkeypatch_setattr"
+
+    if "mocker" not in aliases:
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "patch"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "mocker"
+        ):
+            return "patch_dotted"
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "object"
+            and isinstance(func.value, ast.Attribute)
+            and func.value.attr == "patch"
+            and isinstance(func.value.value, ast.Name)
+            and func.value.value.id == "mocker"
+        ):
+            return "patch_object"
+
+    dotted_func = _resolve_expr_dotted(aliases, func)
+    if dotted_func == "unittest.mock.patch":
+        return "patch_dotted"
+    if dotted_func == "unittest.mock.patch.object":
+        return "patch_object"
+    return None
+
+
+def _extract_object_hit(
+    sub: ast.Call,
+    target_expr: ast.expr,
+    symbol_expr: ast.expr | None,
+    src_roots: Sequence[Path],
+    aliases: dict[str, str],
+    target_roots: frozenset[str],
+) -> _ParsedHit | None:
+    if not (isinstance(symbol_expr, ast.Constant) and isinstance(symbol_expr.value, str)):
+        return None
+    resolved = _resolve_module(src_roots, aliases, target_expr)
+    if resolved is None:
+        return None
+    dotted, _path = resolved
+    if not _is_target_module(dotted, target_roots):
+        return None
+    return _ParsedHit(
+        line=sub.lineno,
+        symbol=symbol_expr.value,
+        module=dotted,
+        obj=_clip(_collapse_whitespace(ast.unparse(target_expr))),
+        allow_defined=False,
+    )
+
+
+def _extract_dotted_hit(
+    sub: ast.Call,
+    target_expr: ast.expr | None,
+    src_roots: Sequence[Path],
+    target_roots: frozenset[str],
+) -> _ParsedHit | None:
+    if not (isinstance(target_expr, ast.Constant) and isinstance(target_expr.value, str)):
+        return None
+    resolved = _resolve_dotted_target(src_roots, target_roots, target_expr.value)
+    if resolved is None:
+        return None
+    module, symbol, allow_defined = resolved
+    return _ParsedHit(
+        line=sub.lineno,
+        symbol=symbol,
+        module=module,
+        obj=_clip(target_expr.value),
+        allow_defined=allow_defined,
+    )
+
+
+def _extract_call_hit(
+    sub: ast.Call,
+    src_roots: Sequence[Path],
+    aliases: dict[str, str],
+    target_roots: frozenset[str],
+) -> _ParsedHit | None:
+    kind = _classify_patch_call(sub.func, aliases)
+    if kind is None:
+        return None
+    kw_args = _kw_map(sub)
+
+    if kind == "monkeypatch_setattr":
+        target_expr = _get_arg(sub, kw_args, 0, "target")
+        if target_expr is None:
+            return None
+        if isinstance(target_expr, ast.Constant) and isinstance(target_expr.value, str):
+            if _is_bool_literal(kw_args.get("raising"), False):
+                return None
+            if len(sub.args) < 2 and "name" not in kw_args and "value" not in kw_args:
+                return None
+            return _extract_dotted_hit(sub, target_expr, src_roots, target_roots)
+        if _is_bool_literal(_get_arg(sub, kw_args, 3, "raising"), False):
+            return None
+        symbol_expr = _get_arg(sub, kw_args, 1, "name")
+        return _extract_object_hit(sub, target_expr, symbol_expr, src_roots, aliases, target_roots)
+
+    if kind == "patch_dotted":
+        if _is_bool_literal(_get_arg(sub, kw_args, 3, "create"), True):
+            return None
+        target_expr = _get_arg(sub, kw_args, 0, "target")
+        return _extract_dotted_hit(sub, target_expr, src_roots, target_roots)
+
+    if kind == "patch_object":
+        if _is_bool_literal(_get_arg(sub, kw_args, 4, "create"), True):
+            return None
+        target_expr = _get_arg(sub, kw_args, 0, "target")
+        if target_expr is None:
+            return None
+        attr_expr = _get_arg(sub, kw_args, 1, "attribute")
+        return _extract_object_hit(sub, target_expr, attr_expr, src_roots, aliases, target_roots)
+
+    return None
+
+
 def _visit_mock_calls(
     node: ast.AST,
     src_roots: Sequence[Path],
     aliases: dict[str, str],
     target_roots: frozenset[str],
-) -> list[RawHit]:
-    hits: list[RawHit] = []
+) -> list[_ParsedHit]:
+    hits: list[_ParsedHit] = []
     for sub in ast.walk(node):
         if not isinstance(sub, ast.Call):
             continue
-        func = sub.func
-        if not (isinstance(func, ast.Attribute) and func.attr == "setattr"):
-            continue
-        if not (isinstance(func.value, ast.Name) and func.value.id == "monkeypatch"):
-            continue
-        if len(sub.args) < 2:
-            continue
-        obj_expr, symbol_expr = sub.args[0], sub.args[1]
-        if not (isinstance(symbol_expr, ast.Constant) and isinstance(symbol_expr.value, str)):
-            continue
-        resolved = _resolve_module(src_roots, aliases, obj_expr)
-        if resolved is None:
-            continue
-        dotted, _path = resolved
-        if not _is_target_module(dotted, target_roots):
-            continue
-        hits.append(
-            RawHit(
-                line=sub.lineno,
-                symbol=symbol_expr.value,
-                module=dotted,
-                obj=_clip(_collapse_whitespace(ast.unparse(obj_expr))),
-            )
-        )
+        hit = _extract_call_hit(sub, src_roots, aliases, target_roots)
+        if hit is not None:
+            hits.append(hit)
     return hits
 
 
@@ -360,7 +579,7 @@ def scan_test_source(
     targets: Sequence[str],
     src_roots: Sequence[str] = (".", "src"),
 ) -> list[RawHit]:
-    """Scan a single test source string for `monkeypatch.setattr(<obj>, "<sym>", ...)` hits."""
+    """Scan a single test source string for supported mock/monkeypatch call hits."""
     tree = ast.parse(source)
     aliases = _module_aliases(tree)
     resolved_src_roots = _resolve_src_roots(root, src_roots)
@@ -372,7 +591,7 @@ def scan_test_source(
         if key in seen:
             continue
         seen.add(key)
-        unique.append(hit)
+        unique.append(RawHit(line=hit.line, symbol=hit.symbol, module=hit.module, obj=hit.obj))
     unique.sort(key=lambda hit: (hit.line, hit.symbol, hit.module))
     return unique
 
@@ -510,7 +729,7 @@ def collect_sites(
     resolved_src_roots = _resolve_src_roots(resolved_root, eff_config.src_roots)
     target_roots = frozenset(eff_config.targets)
     module_sources: dict[str, str] = {}
-    reference_cache: dict[tuple[str, str], bool] = {}
+    reference_cache: dict[tuple[str, str, bool], bool] = {}
     patch_sites = 0
     sites: list[Site] = []
 
@@ -527,10 +746,10 @@ def collect_sites(
             ) from exc
 
         aliases = _module_aliases(tree)
-        unique: list[RawHit] = []
-        seen: set[tuple[int, str, str, str]] = set()
+        unique: list[_ParsedHit] = []
+        seen: set[tuple[int, str, str, str, bool]] = set()
         for hit in _visit_mock_calls(tree, resolved_src_roots, aliases, target_roots):
-            key = (hit.line, hit.symbol, hit.module, hit.obj)
+            key = (hit.line, hit.symbol, hit.module, hit.obj, hit.allow_defined)
             if key not in seen:
                 seen.add(key)
                 unique.append(hit)
@@ -544,7 +763,12 @@ def collect_sites(
         rel_path = _relative_posix(test_path, resolved_root)
         for hit in unique:
             if _module_reference_cached(
-                resolved_src_roots, hit.module, hit.symbol, module_sources, reference_cache
+                resolved_src_roots,
+                hit.module,
+                hit.symbol,
+                module_sources,
+                reference_cache,
+                allow_defined=hit.allow_defined,
             ):
                 continue
             exempt, reason, empty_reason = suppression_state(

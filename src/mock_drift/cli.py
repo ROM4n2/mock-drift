@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.metadata
 import io
 import sys
 from collections.abc import Sequence
@@ -12,6 +13,13 @@ from pathlib import Path
 from mock_drift import __version__
 from mock_drift.config import ScanEnvironmentError, discover_root, resolve_config
 from mock_drift.scanner import run_scan
+
+
+def _package_version() -> str:
+    try:
+        return importlib.metadata.version("mock-drift")
+    except importlib.metadata.PackageNotFoundError:
+        return __version__
 
 
 def _reconfigure_utf8(stream: object) -> None:
@@ -24,8 +32,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mock-drift",
         description=(
-            "Detect stale monkeypatch.setattr targets whose patched symbol is no longer "
-            "referenced in the target production module."
+            "Detect stale monkeypatch.setattr, unittest.mock.patch / patch.object, "
+            "and mocker.patch targets whose patched symbol is no longer referenced "
+            "in the target production module."
         ),
     )
     parser.add_argument(
@@ -97,7 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version",
         action="version",
-        version=f"%(prog)s {__version__}",
+        version=f"%(prog)s {_package_version()}",
     )
     return parser
 

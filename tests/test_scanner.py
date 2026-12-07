@@ -239,7 +239,7 @@ def test_ignores_non_string_symbol(tmp_path: Path) -> None:
     assert _scan_tuples(root) == []
 
 
-def test_ignores_string_addressed_setattr(tmp_path: Path) -> None:
+def test_dotted_string_monkeypatch_depth_ge_2_checks_owner_not_attr(tmp_path: Path) -> None:
     source = (
         "def test_x(monkeypatch):\n"
         '    monkeypatch.setattr("app.routes.encounter.httpx.stream", lambda *a, **k: None)\n'
@@ -247,7 +247,9 @@ def test_ignores_string_addressed_setattr(tmp_path: Path) -> None:
     root = _make_tree(
         tmp_path, {"tests/test_sample.py": source, "app/routes/encounter.py": _MODULE_USES_GET}
     )
-    assert _scan_tuples(root) == []
+    res = collect_sites(root, config=_default_cfg())
+    assert res.patch_sites == 1
+    assert res.sites == []
 
 
 def test_ignores_other_setattr_receivers(tmp_path: Path) -> None:
@@ -371,3 +373,324 @@ def test_run_scan_environment_errors_return_two(tmp_path: Path) -> None:
     err = io.StringIO()
     assert run_scan(bad_target, config=cfg, out=out, err=err) == 2
     assert "Unable to parse target module" in err.getvalue()
+
+
+# --- v0.2: unittest.mock.patch, patch.object, mocker.patch, dotted monkeypatch ---
+
+
+def test_unittest_mock_patch_import_variants_and_forms(tmp_path: Path) -> None:
+    test_source = (
+        "import unittest\n"
+        "import unittest as ut\n"
+        "import unittest.mock as um\n"
+        "from unittest import mock\n"
+        "from unittest import mock as m_alias\n"
+        "from unittest.mock import patch\n"
+        "from unittest.mock import patch as p\n"
+        "\n"
+        '@patch("app.helper_mod._helper")\n'
+        "def test_decorator(m):\n"
+        "    pass\n"
+        "\n"
+        '@m_alias.patch("app.helper_mod._helper")\n'
+        "class TestClassDecorated:\n"
+        "    def test_ctx_and_plain(self):\n"
+        '        with mock.patch("app.helper_mod._helper"):\n'
+        "            pass\n"
+        '        with um.patch(target="app.helper_mod._helper"):\n'
+        "            pass\n"
+        '        with unittest.mock.patch("app.helper_mod._helper"):\n'
+        "            pass\n"
+        '        with ut.mock.patch("app.helper_mod._helper"):\n'
+        "            pass\n"
+        '        p("app.helper_mod._helper").start()\n'
+    )
+    root = _make_tree(
+        tmp_path,
+        {"tests/test_sample.py": test_source, "app/helper_mod.py": _DEAD_NAME_MODULE},
+    )
+    assert _scan_tuples(root) == [
+        (9, "_helper", "app.helper_mod", "app.helper_mod._helper"),
+        (13, "_helper", "app.helper_mod", "app.helper_mod._helper"),
+        (16, "_helper", "app.helper_mod", "app.helper_mod._helper"),
+        (18, "_helper", "app.helper_mod", "app.helper_mod._helper"),
+        (20, "_helper", "app.helper_mod", "app.helper_mod._helper"),
+        (22, "_helper", "app.helper_mod", "app.helper_mod._helper"),
+        (24, "_helper", "app.helper_mod", "app.helper_mod._helper"),
+    ]
+
+
+def test_unittest_mock_patch_passes_when_symbol_referenced_or_exported(tmp_path: Path) -> None:
+    export_mod = '__all__ = ["pub"]\n\ndef pub() -> int:\n    return 1\n'
+    test_source = (
+        "from unittest.mock import patch\n"
+        "\n"
+        '@patch("app.helper_mod._helper")\n'
+        '@patch("app.exported.pub")\n'
+        "def test_ok(m1, m2):\n"
+        "    pass\n"
+    )
+    root = _make_tree(
+        tmp_path,
+        {
+            "tests/test_sample.py": test_source,
+            "app/helper_mod.py": _CALLED_NAME_MODULE,
+            "app/exported.py": export_mod,
+        },
+    )
+    res = collect_sites(root, config=_default_cfg())
+    assert res.patch_sites == 2
+    assert res.sites == []
+
+
+def test_patch_object_variants_and_keyword_args(tmp_path: Path) -> None:
+    test_source = (
+        "import unittest.mock\n"
+        "from unittest import mock\n"
+        "from unittest.mock import patch\n"
+        "from unittest.mock import patch as p\n"
+        "from app import helper_mod\n"
+        "\n"
+        '@patch.object(helper_mod, "_helper")\n'
+        "def test_dec(m):\n"
+        "    pass\n"
+        "\n"
+        "def test_calls():\n"
+        '    with mock.patch.object(helper_mod, attribute="_helper"):\n'
+        "        pass\n"
+        '    with unittest.mock.patch.object(target=helper_mod, attribute="_helper"):\n'
+        "        pass\n"
+        '    p.object(helper_mod, "_helper").start()\n'
+    )
+    root = _make_tree(
+        tmp_path,
+        {"tests/test_sample.py": test_source, "app/helper_mod.py": _DEAD_NAME_MODULE},
+    )
+    assert _scan_tuples(root) == [
+        (7, "_helper", "app.helper_mod", "helper_mod"),
+        (12, "_helper", "app.helper_mod", "helper_mod"),
+        (14, "_helper", "app.helper_mod", "helper_mod"),
+        (16, "_helper", "app.helper_mod", "helper_mod"),
+    ]
+
+
+def test_mocker_patch_and_mocker_patch_object(tmp_path: Path) -> None:
+    test_source = (
+        "from app import helper_mod\n"
+        "\n"
+        "def test_mocker(mocker):\n"
+        '    mocker.patch("app.helper_mod._helper")\n'
+        '    mocker.patch(target="app.helper_mod._helper")\n'
+        '    mocker.patch.object(helper_mod, "_helper")\n'
+        '    mocker.patch.object(target=helper_mod, attribute="_helper")\n'
+    )
+    root = _make_tree(
+        tmp_path,
+        {"tests/test_sample.py": test_source, "app/helper_mod.py": _DEAD_NAME_MODULE},
+    )
+    assert _scan_tuples(root) == [
+        (4, "_helper", "app.helper_mod", "app.helper_mod._helper"),
+        (5, "_helper", "app.helper_mod", "app.helper_mod._helper"),
+        (6, "_helper", "app.helper_mod", "helper_mod"),
+        (7, "_helper", "app.helper_mod", "helper_mod"),
+    ]
+
+
+def test_monkeypatch_setattr_dotted_string_and_keyword_args(tmp_path: Path) -> None:
+    test_source = (
+        "from app import helper_mod\n"
+        "\n"
+        "def test_mp(monkeypatch):\n"
+        '    monkeypatch.setattr("app.helper_mod._helper", lambda: 2)\n'
+        '    monkeypatch.setattr(target="app.helper_mod._helper", name=lambda: 2)\n'
+        '    monkeypatch.setattr(helper_mod, name="_helper", value=lambda: 2)\n'
+        '    monkeypatch.setattr(target=helper_mod, name="_helper", value=lambda: 2)\n'
+    )
+    root = _make_tree(
+        tmp_path,
+        {"tests/test_sample.py": test_source, "app/helper_mod.py": _DEAD_NAME_MODULE},
+    )
+    assert _scan_tuples(root) == [
+        (4, "_helper", "app.helper_mod", "app.helper_mod._helper"),
+        (5, "_helper", "app.helper_mod", "app.helper_mod._helper"),
+        (6, "_helper", "app.helper_mod", "helper_mod"),
+        (7, "_helper", "app.helper_mod", "helper_mod"),
+    ]
+
+
+def test_dotted_string_depth_ge_2_allows_defined_class_without_inheritance_fp(
+    tmp_path: Path,
+) -> None:
+    service_mod = (
+        "class Base:\n"
+        "    def inherited(self) -> int:\n"
+        "        return 1\n"
+        "\n"
+        "class Child(Base):\n"
+        "    pass\n"
+    )
+    test_source = (
+        "from unittest.mock import patch\n"
+        "\n"
+        "def test_depth_two(monkeypatch, mocker):\n"
+        '    with patch("app.service.Child.inherited", return_value=2):\n'
+        "        pass\n"
+        '    mocker.patch("app.service.Child.dynamic_attr")\n'
+        '    monkeypatch.setattr("app.service.Child.deep.attr", 1)\n'
+        '    with patch("app.service.RemovedClass.run"):\n'
+        "        pass\n"
+    )
+    root = _make_tree(
+        tmp_path,
+        {"tests/test_sample.py": test_source, "app/service.py": service_mod},
+    )
+    res = collect_sites(root, config=_default_cfg())
+    assert res.patch_sites == 4
+    assert [(s.line, s.symbol, s.module, s.obj) for s in res.sites] == [
+        (8, "RemovedClass", "app.service", "app.service.RemovedClass.run")
+    ]
+
+
+def test_dotted_string_depth_ge_2_flags_unreferenced_reexport_owner(tmp_path: Path) -> None:
+    service_mod = "from elsewhere import LegacyClient\n"
+    test_source = (
+        "from unittest.mock import patch\n"
+        "\n"
+        '@patch("app.service.LegacyClient.send")\n'
+        "def test_stale_reexport(m):\n"
+        "    pass\n"
+    )
+    root = _make_tree(
+        tmp_path,
+        {"tests/test_sample.py": test_source, "app/service.py": service_mod},
+    )
+    assert _scan_tuples(root) == [
+        (3, "LegacyClient", "app.service", "app.service.LegacyClient.send")
+    ]
+
+
+def test_dotted_string_resolves_package_init_and_ignores_non_target(tmp_path: Path) -> None:
+    init_source = 'from app.pkg import sub\n\n__all__ = ["sub"]\n'
+    test_source = (
+        "from unittest.mock import patch\n"
+        "\n"
+        "def test_pkg():\n"
+        '    with patch("app.pkg.sub"):\n'
+        "        pass\n"
+        '    with patch("app.pkg.missing_attr"):\n'
+        "        pass\n"
+        '    with patch("os.path.exists"):\n'
+        "        pass\n"
+    )
+    root = _make_tree(
+        tmp_path,
+        {
+            "tests/test_sample.py": test_source,
+            "app/pkg/__init__.py": init_source,
+            "app/pkg/sub.py": "VAL = 1\n",
+        },
+    )
+    res = collect_sites(root, config=_default_cfg())
+    assert res.patch_sites == 2
+    assert [(s.line, s.symbol, s.module, s.obj) for s in res.sites] == [
+        (6, "missing_attr", "app.pkg", "app.pkg.missing_attr")
+    ]
+
+
+def test_skips_create_true_and_raising_false_but_keeps_defaults(tmp_path: Path) -> None:
+    test_source = (
+        "from unittest.mock import patch\n"
+        "from app import helper_mod\n"
+        "\n"
+        "def test_dynamic_creation(monkeypatch, mocker):\n"
+        '    with patch("app.helper_mod._helper", create=True):\n'
+        "        pass\n"
+        '    with patch("app.helper_mod._helper", None, None, True):\n'
+        "        pass\n"
+        '    with patch.object(helper_mod, "_helper", create=True):\n'
+        "        pass\n"
+        '    with patch.object(helper_mod, "_helper", None, None, True):\n'
+        "        pass\n"
+        '    mocker.patch("app.helper_mod._helper", create=True)\n'
+        '    mocker.patch.object(helper_mod, "_helper", create=True)\n'
+        '    monkeypatch.setattr(helper_mod, "_helper", lambda: 1, raising=False)\n'
+        '    monkeypatch.setattr(helper_mod, "_helper", lambda: 1, False)\n'
+        '    monkeypatch.setattr("app.helper_mod._helper", lambda: 1, raising=False)\n'
+        '    with patch("app.helper_mod._helper", create=False):\n'
+        "        pass\n"
+        '    monkeypatch.setattr(helper_mod, "_helper", lambda: 1, raising=True)\n'
+    )
+    root = _make_tree(
+        tmp_path,
+        {"tests/test_sample.py": test_source, "app/helper_mod.py": _DEAD_NAME_MODULE},
+    )
+    res = collect_sites(root, config=_default_cfg())
+    assert res.patch_sites == 2
+    assert [(s.line, s.symbol, s.module) for s in res.sites] == [
+        (18, "_helper", "app.helper_mod"),
+        (20, "_helper", "app.helper_mod"),
+    ]
+
+
+def test_ignores_non_unittest_patch_dynamic_strings_dict_and_multiple(tmp_path: Path) -> None:
+    test_source = (
+        "from unittest.mock import patch as std_patch\n"
+        "from custom_lib import patch\n"
+        "from app import helper_mod\n"
+        "\n"
+        "def local_patch(target):\n"
+        "    return target\n"
+        "\n"
+        "def test_skips(mocker, client):\n"
+        '    patch("app.helper_mod._helper")\n'
+        '    local_patch("app.helper_mod._helper")\n'
+        '    client.patch("app.helper_mod._helper")\n'
+        '    sym = "_helper"\n'
+        '    std_patch(f"app.helper_mod.{sym}")\n'
+        '    std_patch("app.helper_mod." + sym)\n'
+        '    mocker.patch(f"app.helper_mod.{sym}")\n'
+        '    std_patch.dict("app.helper_mod.__dict__", {"a": 1})\n'
+        '    std_patch.multiple(helper_mod, _helper=object())\n'
+        '    mocker.patch.dict("app.helper_mod.__dict__", {"a": 1})\n'
+        '    mocker.patch.multiple(helper_mod, _helper=object())\n'
+        '    args = ("app.helper_mod._helper",)\n'
+        "    std_patch(*args)\n"
+    )
+    root = _make_tree(
+        tmp_path,
+        {"tests/test_sample.py": test_source, "app/helper_mod.py": _DEAD_NAME_MODULE},
+    )
+    res = collect_sites(root, config=_default_cfg())
+    assert res.patch_sites == 0
+    assert res.sites == []
+
+
+def test_decorator_suppression_same_line_above_and_empty_reason(tmp_path: Path) -> None:
+    test_source = (
+        "from unittest.mock import patch\n"
+        "\n"
+        '@patch("app.helper_mod._helper")  # mock-drift-ok: same line decorator\n'
+        "def test_same(m):\n"
+        "    pass\n"
+        "\n"
+        "# mock-drift-ok: above decorator\n"
+        '@patch("app.helper_mod._helper")\n'
+        "def test_above(m):\n"
+        "    pass\n"
+        "\n"
+        '@patch("app.helper_mod._helper")  # mock-drift-ok:\n'
+        "def test_empty(m):\n"
+        "    pass\n"
+    )
+    root = _make_tree(
+        tmp_path,
+        {"tests/test_sample.py": test_source, "app/helper_mod.py": _DEAD_NAME_MODULE},
+    )
+    out, err = io.StringIO(), io.StringIO()
+    assert run_scan(root, config=_default_cfg(), out=out, err=err) == 1
+    rendered = out.getvalue()
+    assert "[exempt] mock-drift-ok: same line decorator" in rendered
+    assert "[exempt] mock-drift-ok: above decorator" in rendered
+    assert "tests/test_sample.py:12 | _helper | app.helper_mod" in rendered
+    assert "empty reason after mock-drift-ok:" in rendered
+    assert "(2 exempt, 1 violation(s))" in rendered
