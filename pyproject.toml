@@ -1,0 +1,71 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mock-drift"
+version = "0.1.0"
+description = "Zero-dependency AST gate catching stale monkeypatch.setattr targets against production modules."
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Haoyu Xi", email = "beianderen@gmail.com" }]
+requires-python = ">=3.11"
+dependencies = []
+keywords = [
+    "pytest",
+    "monkeypatch",
+    "ast",
+    "linter",
+    "pre-commit",
+    "testing",
+    "static-analysis",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/ROM4n2/mock-drift"
+Repository = "https://github.com/ROM4n2/mock-drift"
+Issues = "https://github.com/ROM4n2/mock-drift/issues"
+
+[project.optional-dependencies]
+dev = [
+    "build>=1.2",
+    "mypy>=1.11",
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "twine>=5.0",
+]
+
+[project.scripts]
+mock-drift = "mock_drift.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+mypy_path = "src"

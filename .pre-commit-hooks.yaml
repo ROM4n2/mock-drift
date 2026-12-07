@@ -1,0 +1,8 @@
+- id: mock-drift
+  name: Check pytest mock drift
+  description: Verify monkeypatch.setattr targets are still referenced or self-exported in production modules.
+  entry: mock-drift
+  language: python
+  types: [python]
+  pass_filenames: false
+  require_serial: true
