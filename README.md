@@ -1,6 +1,38 @@
 # mock-drift
 
+[![CI](https://github.com/ROM4n2/mock-drift/actions/workflows/ci.yml/badge.svg)](https://github.com/ROM4n2/mock-drift/actions/workflows/ci.yml)
+[![PyPI version](https://img.shields.io/pypi/v/mock-drift.svg)](https://pypi.org/project/mock-drift/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://pypi.org/project/mock-drift/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/ROM4n2/mock-drift/blob/main/LICENSE)
+[![Dependencies: zero](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](https://github.com/ROM4n2/mock-drift/blob/main/pyproject.toml)
+
 Zero-dependency AST gate that catches stale `monkeypatch.setattr(<obj>, "<symbol>", ...)` sites where the patched symbol is no longer referenced in the target production module (and is not a self-owned `__all__` export).
+
+## Quick Start
+
+Try it immediately with zero installation:
+
+```bash
+uvx mock-drift --target your_package
+```
+
+Or install from PyPI (requires Python 3.11+, zero runtime dependencies):
+
+```bash
+pip install mock-drift
+```
+
+Or add it as a `pre-commit` hook in `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/ROM4n2/mock-drift
+    rev: v0.1.0
+    hooks:
+      - id: mock-drift
+```
+
+> The hook sets `pass_filenames: false` so edits touching only production modules still trigger a full scan of your tests.
 
 ## Why? (Before / After)
 
@@ -21,25 +53,18 @@ from mypkg import client
 
 def test_fetch(monkeypatch):
     monkeypatch.setattr(client.httpx, "get", lambda url: "fake")
-    ...
 ```
 
-- **Before (`pytest` alone)**: `monkeypatch.setattr(client.httpx, "get", ...)` succeeds silently without raising `AttributeError`, because `httpx.get` still exists. The patch becomes a silent no-op ("false green") until real network calls leak out.
-- **After (`mock-drift`)**: Statically cross-checks test patches against `mypkg/client.py` and fails immediately before runtime:
+- **Before (`pytest` alone)**: `monkeypatch.setattr(client.httpx, "get", ...)` succeeds silently without raising `AttributeError` because `httpx.get` still exists on `httpx`. The patch becomes a no-op ("false green") while real calls bypass the mock.
+- **After (`mock-drift`)**: Statically cross-checks test patches against `src/mypkg/client.py` and fails immediately:
 
 ```text
+$ mock-drift --target mypkg
 tests/test_client.py:4 | get | mypkg.client | obj='client.httpx'
 [mock-drift] Scanned 1 Python file(s); 1 production patch site(s); 1 drift candidate(s) (0 exempt, 1 violation(s)).
 [mock-drift] FAIL: 1 unexempted mock-drift violation(s) (patched symbol is neither referenced nor a self-owned __all__ export in target module).
+# exit code: 1
 ```
-
-## Installation
-
-```bash
-pip install mock-drift
-```
-
-Requires Python 3.11+ (pure standard library, zero runtime dependencies).
 
 ## Configuration (`pyproject.toml`)
 
@@ -78,26 +103,23 @@ Place `# mock-drift-ok: <reason>` on the `monkeypatch.setattr(...)` call line or
 monkeypatch.setattr(mod.plugin, "legacy_hook", fake_hook)
 ```
 
-## Pre-commit Hook
-
-```yaml
-repos:
-  - repo: https://github.com/ROM4n2/mock-drift
-    rev: v0.1.0
-    hooks:
-      - id: mock-drift
-```
-
-Note: The hook sets `pass_filenames: false` so changes in production modules alone also trigger a full scan of your tests.
-
 ## Exit Codes
 
 - `0`: Clean pass (or `--report-only` with valid configuration/environment).
 - `1`: One or more unexempted mock-drift violations found.
 - `2`: Environment, configuration, or syntax error (missing `targets`, missing test paths, unreadable file, invalid TOML, or `SyntaxError`).
 
-## v0.1 Scope
+## Known Scope & Roadmap
 
-- Detects `monkeypatch.setattr(<obj>, "<symbol>", ...)` where `<obj>` resolves via static `import` / `from ... import` chains.
-- Skips dynamic symbol names, local variable reassignments, relative imports, `import *`, and dotted-string first arguments (`monkeypatch.setattr("pkg.mod.sym", ...)`).
-- `unittest.mock.patch` / `pytest-mock` support is planned for v0.2.
+### v0.1 Scope
+
+- Statically checks `monkeypatch.setattr(<obj>, "<symbol>", ...)` across test files, resolving `<obj>` via `import` / `from ... import` chains against configured production packages and source roots.
+- Passes when `<symbol>` is still referenced in the target module or declared as a self-owned `__all__` export (direct definitions or direct submodules of `__init__.py`; bare re-exports are still flagged).
+- Enforces non-empty `# mock-drift-ok: <reason>` inline exemptions (same line or line above) and deterministic `0`/`1`/`2` exit codes.
+- Pure Python standard library (`>=3.11`) with zero runtime dependencies.
+- **Intentional exclusions (to avoid false positives):** dynamic symbol names (`setattr(obj, name_var, ...)`), local variable reassignments (`m = mod; monkeypatch.setattr(m, ...)`), relative imports, `import *`, and dotted-string first arguments (`monkeypatch.setattr("pkg.mod.sym", ...)`).
+
+### Roadmap (v0.2)
+
+- Support `unittest.mock.patch(...)` and `unittest.mock.patch.object(...)` target validation.
+- Support `pytest-mock` `mocker.patch(...)` and `mocker.patch.object(...)` target validation.
